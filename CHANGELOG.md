@@ -30,7 +30,7 @@ All notable changes to Google Flow MCP are documented here.
 
 ### Security
 
-- Updated `@modelcontextprotocol/sdk` to 1.32.x, `zod` past the 4.6.6 advisory, and transitive `body-parser`, `fast-uri`, `hono`, `qs`, `ip-address`, `proxy-addr`; `npm audit` reports 0 vulnerabilities
+- Updated the lockfile to `@modelcontextprotocol/sdk` 1.32.2 (package range `^1.29.0`), `zod` past the 4.6.6 advisory, and transitive `body-parser`, `fast-uri`, `hono`, `qs`, `ip-address`, `proxy-addr`; `npm audit` reports 0 vulnerabilities
 
 ### Added
 
