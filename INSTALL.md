@@ -21,14 +21,14 @@ Antigravity's official MCP documentation uses `~/.gemini/config/mcp_config.json`
 Windows PowerShell:
 
 ```powershell
-git clone https://github.com/retrolyze52/google-flow-mcp.git "$env:LOCALAPPDATA\google-flow-mcp"
+git clone https://github.com/miyakejima/google-flow-mcp.git "$env:LOCALAPPDATA\google-flow-mcp"
 Set-Location "$env:LOCALAPPDATA\google-flow-mcp"
 ```
 
 macOS/Linux:
 
 ```bash
-git clone https://github.com/retrolyze52/google-flow-mcp.git "$HOME/.local/share/google-flow-mcp"
+git clone https://github.com/miyakejima/google-flow-mcp.git "$HOME/.local/share/google-flow-mcp"
 cd "$HOME/.local/share/google-flow-mcp"
 ```
 

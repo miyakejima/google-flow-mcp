@@ -110,9 +110,9 @@ All notable changes to Google Flow MCP are documented here.
 - Browser extension installation currently uses developer-mode “Load unpacked” setup
 - Live image, reference-file, upscale-download, macOS/Linux browser, and multi-account concurrency paths need broader opt-in validation
 
-[0.1.0]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.1.0
-[0.1.1]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.1.1
-[0.2.0]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.2.0
-[0.2.1]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.2.1
-[0.2.2]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.2.2
-[0.2.3]: https://github.com/retrolyze52/google-flow-mcp/releases/tag/v0.2.3
+[0.1.0]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.1.0
+[0.1.1]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.1.1
+[0.2.0]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.2.0
+[0.2.1]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.2.1
+[0.2.2]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.2.2
+[0.2.3]: https://github.com/miyakejima/google-flow-mcp/releases/tag/v0.2.3
