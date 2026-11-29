@@ -52,14 +52,14 @@
     "playwright",
     "remotion"
   ],
-  "author": "retrolyze52",
+  "author": "miyakejima",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/retrolyze52/google-flow-mcp.git"
+    "url": "git+https://github.com/miyakejima/google-flow-mcp.git"
   },
-  "homepage": "https://github.com/retrolyze52/google-flow-mcp#readme",
+  "homepage": "https://github.com/miyakejima/google-flow-mcp#readme",
   "bugs": {
-    "url": "https://github.com/retrolyze52/google-flow-mcp/issues"
+    "url": "https://github.com/miyakejima/google-flow-mcp/issues"
   },
   "license": "MIT",
   "dependencies": {

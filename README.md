@@ -130,7 +130,7 @@ This prevents an agent from scrolling around Flow's marketing site when the sele
 ### Install
 
 ```powershell
-git clone https://github.com/retrolyze52/google-flow-mcp.git
+git clone https://github.com/miyakejima/google-flow-mcp.git
 cd google-flow-mcp
 npm ci
 npm run check
@@ -221,7 +221,7 @@ Open a new Codex task after changing MCP configuration. This does not restart Ch
 Antigravity 2.0, Antigravity IDE, and Antigravity CLI support local stdio MCP servers. Clone into a stable directory—not Antigravity's disposable `scratch` directory—then run the supported installer:
 
 ```powershell
-git clone https://github.com/retrolyze52/google-flow-mcp.git "$env:LOCALAPPDATA\google-flow-mcp"
+git clone https://github.com/miyakejima/google-flow-mcp.git "$env:LOCALAPPDATA\google-flow-mcp"
 Set-Location "$env:LOCALAPPDATA\google-flow-mcp"
 npm run setup:antigravity
 ```
