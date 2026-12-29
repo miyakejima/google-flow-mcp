@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { normalizeAsbUrlKey } from "../src/capabilities.js";
 import {
   identitiesFor,
   resolveMediaIdentities,
@@ -28,6 +29,18 @@ test("a tracked generated asset still resolves after gallery reordering", () => 
   ];
 
   assert.deepEqual(resolveMediaIdentities(reordered, identities), [reordered[0]]);
+});
+
+test("flow.google.com /asb/ assets match across resized thumbnail URLs", () => {
+  const thumbKey = normalizeAsbUrlKey("https://flow.google.com/asb/TOKEN_1=s512-rw")!;
+  const fullKey = normalizeAsbUrlKey("https://flow.google.com/asb/TOKEN_1=w1280-h720-no")!;
+  const baseline = [thumbKey];
+  const generated = ready(0, fullKey, "data-media-id:media-42");
+  assert.deepEqual(selectNewMedia([generated], baseline), []);
+  assert.deepEqual(
+    resolveMediaIdentities([ready(2, thumbKey, "data-media-id:media-42")], identitiesFor([generated])),
+    [ready(2, thumbKey, "data-media-id:media-42")],
+  );
 });
 
 test("ambiguous or missing identities fail closed", () => {
