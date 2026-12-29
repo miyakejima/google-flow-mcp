@@ -3,10 +3,22 @@ import path from "node:path";
 import type { APIResponse, Download, Locator, Page } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
 import { BrowserManager } from "./browser-manager.js";
-import { cleanCapabilityLabel, normalizeCapabilityId, parseDurationSeconds, parseOutputCount, type CapabilityOption } from "./capabilities.js";
+import {
+  buildDurationRange,
+  cleanCapabilityLabel,
+  isFlowTileThumbnailUrl,
+  matchPickerOptionLabel,
+  normalizeAsbUrlKey,
+  normalizeCapabilityId,
+  parseAspectRatio,
+  parseDurationSeconds,
+  parseOutputCount,
+  sliderValueForDuration,
+  type CapabilityOption,
+} from "./capabilities.js";
 import { CookieBridge } from "./cookie-bridge.js";
 import { FlowError } from "./errors.js";
-import { mediaExtension, probeMedia } from "./media.js";
+import { fileSha256, mediaExtension, probeMedia } from "./media.js";
 import {
   flattenMediaKeys,
   identitiesFor,
@@ -14,8 +26,8 @@ import {
   selectNewMedia,
   type MediaSnapshot,
 } from "./media-selection.js";
-import { canonicalFlowProjectUrl } from "./navigation.js";
-import { safeFileStem } from "./paths.js";
+import { canonicalFlowProjectUrl, isFlowUrl } from "./navigation.js";
+import { FLOW_ACCEPTED_UPLOAD_EXTENSIONS, FLOW_ACCEPTED_VIDEO_EXTENSIONS, safeFileStem } from "./paths.js";
 import { FlowStore } from "./store.js";
 import {
   chooseUpscaleOption,
@@ -29,17 +41,34 @@ import {
   type GenerationRequest,
   type MediaType,
   type UiCapabilities,
+  type UiMode,
   type UpscaleFactor,
+  type VideoMode,
 } from "./types.js";
 
 const LOGIN_TEXT = /sign in|choose an account|use your google account/i;
 const FAILURE_TEXT = /generation failed|couldn't generate|unable to generate|not enough (?:ai )?credits|blocked by policy|try again|no se (?:ha podido|pudo) generar|error al generar|puntos insuficientes|int[eé]ntalo de nuevo/i;
+const FLOW_TILE_MIN_WIDTH = 200;
+const LEGACY_IMAGE_MIN_WIDTH = 256;
 
 interface AgentSettingsCapabilities {
   models: { image: CapabilityOption[]; video: CapabilityOption[] };
   ratios: { image: string[]; video: string[] };
   outputs: { image: number[]; video: number[] };
   durationSeconds: number[];
+}
+
+interface DirectWorkspaceCapabilities extends AgentSettingsCapabilities {
+  videoModes: VideoMode[];
+  resolutionsByMedia: { image?: string[]; video?: string[] };
+}
+
+interface DirectDurationSlider {
+  locator: Locator;
+  min: number;
+  max: number;
+  value: number;
+  minSeconds: number;
 }
 
 interface PageAccessState {
@@ -196,7 +225,9 @@ export class FlowAdapter {
       const currentUrl = page.url();
       if (access.workspaceAvailable) {
         await this.openProject(page);
-        await this.ensureAgentAutoApprove(page);
+        if ((await this.detectUiMode(page)) === "agent") {
+          await this.ensureAgentAutoApprove(page);
+        }
         await this.store.markAccountConnected(account.id);
       }
       if (access.workspaceAvailable && !attached) {
@@ -257,12 +288,23 @@ export class FlowAdapter {
         };
       }
       await this.openProject(page).catch(() => undefined);
+      await this.dismissOverlays(page);
       const durationHints = uniqueNumbers(body.split(/\n+/)
         .map(parseDurationSeconds)
         .filter((value): value is number => value !== undefined));
+      const uiMode = await this.detectUiMode(page);
+      let directCapabilities: DirectWorkspaceCapabilities | undefined;
       let agentCapabilities: AgentSettingsCapabilities | undefined;
       let controlText: string[] = [];
-      if (await this.openAgentSettings(page)) {
+      if (uiMode === "direct") {
+        directCapabilities = await this.inspectDirectWorkspace(page);
+        controlText = [
+          ...directCapabilities.models.image.map((option) => option.label),
+          ...directCapabilities.models.video.map((option) => option.label),
+          ...directCapabilities.ratios.image,
+          ...directCapabilities.ratios.video,
+        ];
+      } else if (await this.openAgentSettings(page)) {
         agentCapabilities = await this.readAgentSettings(page, durationHints);
         controlText = [
           ...agentCapabilities.models.image.map((option) => option.label),
@@ -285,11 +327,13 @@ export class FlowAdapter {
         await page.keyboard.press("Escape").catch(() => undefined);
       }
 
-      const videos = this.mediaLocator(page, "video");
-      const upscaleOptions = (await videos.count()) > 0
-        ? await this.readVideoDownloadOptions(page, videos.last()).catch(() => [])
+      const videoSnapshots = await this.mediaSnapshots(page, "video");
+      const readyVideo = videoSnapshots.filter((snapshot) => snapshot.ready).at(-1);
+      const upscaleOptions = readyVideo
+        ? await this.readVideoDownloadOptions(page, this.mediaLocator(page, "video").nth(readyVideo.index)).catch(() => [])
         : [];
-      await page.keyboard.press("Escape").catch(() => undefined);
+      await this.dismissOverlays(page);
+      const capabilities = directCapabilities ?? agentCapabilities;
       const screenshot = this.store.diagnosticPath(`inspect-${account.id}`);
       await page.screenshot({ path: screenshot, fullPage: false });
       return {
@@ -299,18 +343,23 @@ export class FlowAdapter {
         pageKind: "workspace",
         agentInstruction: "Use only the returned live options with flow_generate_video or flow_generate_image. Do not operate Flow through generic browser/computer-use tools.",
         language: await page.locator("html").getAttribute("lang").then((value) => value || "unknown").catch(() => "unknown"),
-        ...(agentCapabilities ? {
-          models: agentCapabilities.models,
-          aspectRatiosByMedia: agentCapabilities.ratios,
-          outputCountsByMedia: agentCapabilities.outputs,
+        ...(capabilities ? {
+          models: capabilities.models,
+          aspectRatiosByMedia: capabilities.ratios,
+          outputCountsByMedia: capabilities.outputs,
         } : {}),
-        visibleModels: unique(agentCapabilities
-          ? [...agentCapabilities.models.image, ...agentCapabilities.models.video].map((option) => option.label)
+        ...(directCapabilities ? {
+          videoModes: directCapabilities.videoModes,
+          resolutionsByMedia: directCapabilities.resolutionsByMedia,
+          acceptedUploadExtensions: [...FLOW_ACCEPTED_UPLOAD_EXTENSIONS],
+        } : {}),
+        visibleModels: unique(capabilities
+          ? [...capabilities.models.image, ...capabilities.models.video].map((option) => option.label)
           : controlText.filter((text) => /veo|omni|nano banana|imagen/i.test(text))),
-        visibleAspectRatios: unique(agentCapabilities
-          ? [...agentCapabilities.ratios.image, ...agentCapabilities.ratios.video]
+        visibleAspectRatios: unique(capabilities
+          ? [...capabilities.ratios.image, ...capabilities.ratios.video]
           : controlText.flatMap((text) => text.match(/\b(?:16:9|9:16|1:1|4:3|3:4)\b/g) ?? [])),
-        visibleDurations: agentCapabilities?.durationSeconds ?? durationHints,
+        visibleDurations: capabilities?.durationSeconds ?? durationHints,
         availableUpscales: upscaleOptions
           .filter((option) => option.kind === "upscale" && option.available)
           .map((option) => option.id),
@@ -333,34 +382,51 @@ export class FlowAdapter {
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
         await this.openProject(page, request.flowProject);
-        await this.ensureAgentAutoApprove(page);
-        await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
-        await this.configureGeneration(page, request);
-        await this.attachReferences(page, request.referenceFiles);
-        await this.fillPrompt(
-          page,
-          `${request.mediaType === "video"
-            ? request.outputs === 1 ? "Create exactly one video" : `Create exactly ${request.outputs} videos`
-            : request.outputs === 1 ? "Create exactly one image" : `Create exactly ${request.outputs} images`}: ${request.prompt}`,
-        );
+        await this.dismissOverlays(page);
+        const uiMode = await this.detectUiMode(page);
+        if (uiMode === "direct") {
+          await this.clearDirectPrompt(page);
+          await this.configureDirectGeneration(page, request);
+          await this.attachDirectReferences(page, request);
+          if (request.mediaType === "video" && request.durationSeconds !== undefined) {
+            await this.applyDirectVideoDuration(page, request);
+          }
+          await this.fillPrompt(page, request.prompt);
+        } else {
+          if (uiMode === "agent" && await this.ensureAgentAutoApprove(page)) {
+            await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
+          }
+          await this.configureGeneration(page, request);
+          await this.attachReferences(page, request.referenceFiles);
+          const promptText = uiMode === "agent"
+            ? `${request.mediaType === "video"
+              ? request.outputs === 1 ? "Create exactly one video" : `Create exactly ${request.outputs} videos`
+              : request.outputs === 1 ? "Create exactly one image" : `Create exactly ${request.outputs} images`}: ${request.prompt}`
+            : request.prompt;
+          await this.fillPrompt(page, promptText);
+        }
 
         const baselineSnapshots = await this.stableMediaBaseline(page, request.mediaType);
         const baseline = baselineSnapshots.length;
         const baselineMediaKeys = flattenMediaKeys(baselineSnapshots);
+        const baselineFailureCount = (await this.readFailedTiles(page)).count;
         await this.store.updateJob(job, "submitted", {
           baselineMediaCount: baseline,
           baselineMediaKeys,
+          baselineFailureCount,
           flowProjectUrl: page.url(),
         });
         await this.clickGenerate(page, request.mediaType, baseline);
         await this.store.updateJob(job, "processing");
 
+        const initialWaitSeconds = request.mediaType === "video" ? 8 : 15;
         const generated = await this.waitForNewMedia(
           page,
           request.mediaType,
           baselineMediaKeys,
           request.outputs,
-          Math.min(request.timeoutSeconds, 20),
+          Math.min(request.timeoutSeconds, initialWaitSeconds),
+          baselineFailureCount,
         );
         if (!generated) return job;
         await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
@@ -397,12 +463,30 @@ export class FlowAdapter {
       if (!job.baselineMediaKeys) {
         throw new FlowError("job_asset_identity_missing", "This job predates exact asset tracking and cannot be refreshed safely. Generate it again with the current MCP version.");
       }
-      const generated = await this.waitForNewMedia(page, job.mediaType, job.baselineMediaKeys, job.outputs, timeoutSeconds);
-      if (generated && job.status === "processing") {
-        await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
-        return await this.finalizeReadyJob(page, job, timeoutSeconds);
+      try {
+        const generated = await this.waitForNewMedia(
+          page,
+          job.mediaType,
+          job.baselineMediaKeys,
+          job.outputs,
+          timeoutSeconds,
+          job.baselineFailureCount ?? 0,
+        );
+        if (generated && job.status === "processing") {
+          await this.store.updateJob(job, "ready", { generatedAssets: identitiesFor(generated) });
+          return await this.finalizeReadyJob(page, job, timeoutSeconds);
+        }
+        return job;
+      } catch (error) {
+        if (error instanceof FlowError && error.code === "generation_failed") {
+          const screenshot = await this.captureDiagnostic(page, `job-${job.id}`);
+          await this.store.updateJob(job, "failed", {
+            error: error.message,
+            ...(screenshot ? { diagnosticScreenshot: screenshot } : {}),
+          });
+        }
+        throw error;
       }
-      return job;
     });
   }
 
@@ -445,7 +529,7 @@ export class FlowAdapter {
 
   private async readyPage(accountId: string, requireLogin: boolean, url?: string): Promise<Page> {
     const page = await this.browsers.pageFor(accountId);
-    if (!page.url().startsWith("https://labs.google/")) {
+    if (!isFlowUrl(page.url())) {
       await page.goto(url || FLOW_URL, { waitUntil: "domcontentloaded" });
     } else if (url && page.url() !== url) {
       await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -498,11 +582,15 @@ export class FlowAdapter {
   }
 
   private async hasWorkspace(page: Page): Promise<boolean> {
-    if (/\/tools\/flow\/project\//i.test(page.url())) return true;
+    if (/\/(?:tools\/flow\/)?project\//i.test(page.url())) return true;
     if (await firstVisible([this.promptLocator(page)])) return true;
-    if (await page.locator('a[href*="/tools/flow/project/"]').count().catch(() => 0)) return true;
+    if (await page.locator('a[href*="/tools/flow/project/"], a[href*="/project/"]').count().catch(() => 0)) return true;
     const createControls = page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) });
-    return (await createControls.count().catch(() => 0)) > 0;
+    if ((await createControls.count().catch(() => 0)) > 0) return true;
+    const newProjectControl = await firstVisible([
+      page.getByRole("button", { name: /new project|create project|start.*project|新建项目|创建项目|nuevo proyecto|crear proyecto/i }),
+    ]);
+    return Boolean(newProjectControl);
   }
 
   private async isSignedIn(page: Page): Promise<boolean> {
@@ -525,12 +613,614 @@ export class FlowAdapter {
 
   private promptLocator(page: Page): Locator {
     return page.locator([
+      'div[role="textbox"][aria-label="What do you want to create?"]',
       'textarea[placeholder*="prompt" i]',
       'textarea[placeholder*="describe" i]',
       '[contenteditable="true"][role="textbox"]',
       '[contenteditable="true"][data-placeholder*="prompt" i]',
       "textarea",
     ].join(", "));
+  }
+
+  private async detectUiMode(page: Page): Promise<UiMode> {
+    if (await firstVisible([page.locator('button[aria-label="Settings trigger"]')])) return "direct";
+    const agentTrigger = await firstVisible([
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }),
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^settings_2$/ }) }),
+    ]);
+    return agentTrigger ? "agent" : "legacy";
+  }
+
+  private async dismissOverlays(page: Page): Promise<void> {
+    const mobileMenu = page.locator("flow-mobile-long-press-menu");
+    if (await firstVisible([mobileMenu])) {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.waitForTimeout(150);
+      const backdrop = await firstVisible([page.locator(".cdk-overlay-backdrop-showing")]);
+      if (backdrop && await firstVisible([mobileMenu])) {
+        await backdrop.click({ force: true }).catch(() => undefined);
+        await page.waitForTimeout(150);
+      }
+    }
+    const rightsModal = page.locator('[role="dialog"]').filter({ hasText: /rights to use/i });
+    if (await firstVisible([rightsModal])) {
+      const cancel = await firstVisible([rightsModal.getByRole("button", { name: /^cancel$/i })]);
+      if (cancel) {
+        await cancel.click().catch(() => undefined);
+        await page.waitForTimeout(150);
+      }
+    }
+    const pickerClose = await firstVisible([
+      page.locator('div[role="dialog"][aria-label="Add assets to the project"] button[aria-label="Close"]'),
+    ]);
+    if (pickerClose) {
+      await pickerClose.click().catch(() => undefined);
+      await page.waitForTimeout(150);
+    }
+    const lingeringOverlay = await firstVisible([
+      page.locator('[role="menu"], [role="listbox"], .cdk-overlay-backdrop-showing'),
+    ]);
+    if (lingeringOverlay) {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.waitForTimeout(150);
+    }
+  }
+
+  private async clearDirectPrompt(page: Page): Promise<void> {
+    const clear = await firstVisible([page.locator('button[aria-label="Clear prompt"]')]);
+    if (!clear) return;
+    await clear.click().catch(() => undefined);
+    await page.waitForTimeout(200);
+  }
+
+  private directSettingsOpenLocator(page: Page): Locator {
+    return page.locator('[role="radio"], button[aria-label="Select model family"]');
+  }
+
+  private async openDirectSettings(page: Page): Promise<boolean> {
+    if (await firstVisible([this.directSettingsOpenLocator(page)])) return true;
+    const trigger = await firstVisible([page.locator('button[aria-label="Settings trigger"]')]);
+    if (!trigger) return false;
+    await trigger.click();
+    await page.waitForTimeout(250);
+    return Boolean(await firstVisible([this.directSettingsOpenLocator(page)]));
+  }
+
+  private async closeDirectSettings(page: Page): Promise<void> {
+    if (!(await firstVisible([this.directSettingsOpenLocator(page)]))) return;
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.waitForTimeout(200);
+    if (await firstVisible([this.directSettingsOpenLocator(page)])) {
+      const trigger = await firstVisible([page.locator('button[aria-label="Settings trigger"]')]);
+      if (trigger) {
+        await trigger.click().catch(() => undefined);
+        await page.waitForTimeout(200);
+      }
+    }
+  }
+
+  private async findDirectRadio(page: Page, predicate: (label: string) => boolean): Promise<Locator | null> {
+    const radios = page.locator('[role="radio"]');
+    const count = await radios.count().catch(() => 0);
+    for (let index = 0; index < count; index += 1) {
+      const radio = radios.nth(index);
+      if (!(await radio.isVisible().catch(() => false))) continue;
+      if (predicate(cleanCapabilityLabel(await radio.innerText().catch(() => "")))) return radio;
+    }
+    return null;
+  }
+
+  private async clickDirectRadio(page: Page, predicate: (label: string) => boolean, label: string): Promise<void> {
+    const radio = await this.findDirectRadio(page, predicate);
+    if (!radio) throw new FlowError("unsupported_option", `Flow Direct UI did not offer the requested ${label}.`);
+    if ((await radio.getAttribute("aria-checked")) !== "true") {
+      await radio.click();
+      await page.waitForTimeout(200);
+    }
+  }
+
+  private async closeSubmenuKeepSettings(page: Page): Promise<void> {
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.waitForTimeout(150);
+    await this.openDirectSettings(page);
+  }
+
+  private async readDirectModels(page: Page): Promise<CapabilityOption[]> {
+    const dropdown = await firstVisible([page.locator('button[aria-label="Select model family"]')]);
+    if (!dropdown) return [];
+    const selectedLabel = cleanCapabilityLabel(await dropdown.innerText().catch(() => ""));
+    const selectedId = normalizeCapabilityId(selectedLabel);
+    await dropdown.click();
+    await page.waitForTimeout(200);
+    const labels = await visibleText(page.locator('button[role="menuitem"], [role="menuitem"]'));
+    await this.closeSubmenuKeepSettings(page);
+    return labels
+      .map(cleanCapabilityLabel)
+      .filter((label) => /(?:banana|omni|veo|imagen)/i.test(label))
+      .map((label) => ({
+        id: normalizeCapabilityId(label),
+        label,
+        selected: normalizeCapabilityId(label) === selectedId,
+      }));
+  }
+
+  private async selectDirectModel(page: Page, requestedModel: string): Promise<void> {
+    const dropdown = await firstVisible([page.locator('button[aria-label="Select model family"]')]);
+    if (!dropdown) throw new FlowError("ui_changed", "Could not find Flow Direct UI model selector.");
+    const requestedId = normalizeCapabilityId(requestedModel);
+    const currentId = normalizeCapabilityId(await dropdown.innerText().catch(() => ""));
+    if (currentId === requestedId) return;
+    await dropdown.click();
+    await page.waitForTimeout(200);
+    const items = page.locator('button[role="menuitem"], [role="menuitem"]');
+    const count = await items.count().catch(() => 0);
+    const available: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const item = items.nth(index);
+      if (!(await item.isVisible().catch(() => false))) continue;
+      const label = cleanCapabilityLabel(await item.innerText().catch(() => ""));
+      if (!label) continue;
+      available.push(`${normalizeCapabilityId(label)} (${label})`);
+      if (normalizeCapabilityId(label) === requestedId) {
+        await item.click();
+        await page.waitForTimeout(250);
+        await this.openDirectSettings(page);
+        return;
+      }
+    }
+    await this.closeSubmenuKeepSettings(page);
+    throw new FlowError("unsupported_option", `Model '${requestedModel}' is not offered in Flow Direct UI.`, available);
+  }
+
+  private async readDirectAspectRatios(page: Page, media: MediaType): Promise<string[]> {
+    if (media === "video") {
+      const labels = await visibleText(page.locator('[role="radio"]'));
+      return unique(labels.map(parseAspectRatio).filter((ratio): ratio is string => Boolean(ratio)));
+    }
+    const dropdown = await firstVisible([page.locator('button[aria-label^="Aspect ratio:"]')]);
+    if (!dropdown) return [];
+    const current = parseAspectRatio(await dropdown.getAttribute("aria-label") ?? "");
+    await dropdown.click();
+    await page.waitForTimeout(200);
+    const options = await visibleText(page.locator('[role="option"], [role="menuitem"], [role="listbox"] button, .cdk-overlay-pane button'));
+    await this.closeSubmenuKeepSettings(page);
+    const parsed = options.map(parseAspectRatio).filter((ratio): ratio is string => Boolean(ratio));
+    return unique([...(current ? [current] : []), ...parsed]);
+  }
+
+  private async selectDirectImageAspectRatio(page: Page, targetRatio: string): Promise<void> {
+    const dropdown = await firstVisible([page.locator('button[aria-label^="Aspect ratio:"]')]);
+    if (!dropdown) throw new FlowError("ui_changed", "Could not find Flow Direct UI image aspect ratio dropdown.");
+    const currentRatio = parseAspectRatio(await dropdown.getAttribute("aria-label") ?? "");
+    if (currentRatio === targetRatio) return;
+    await dropdown.click();
+    await page.waitForTimeout(200);
+    const options = page.locator('[role="option"], [role="menuitem"], [role="listbox"] button, .cdk-overlay-pane button');
+    const count = await options.count().catch(() => 0);
+    for (let index = 0; index < count; index += 1) {
+      const option = options.nth(index);
+      if (!(await option.isVisible().catch(() => false))) continue;
+      if (parseAspectRatio(await option.innerText().catch(() => "")) === targetRatio) {
+        await option.click();
+        await page.waitForTimeout(200);
+        return;
+      }
+    }
+    await this.closeSubmenuKeepSettings(page);
+    throw new FlowError("unsupported_option", `Aspect ratio '${targetRatio}' is not offered for image generation.`);
+  }
+
+  private async readDirectDurationSlider(page: Page): Promise<DirectDurationSlider | null> {
+    const slider = await firstVisible([page.locator('input[type="range"][aria-label="Length"]')]);
+    if (!slider) return null;
+    const raw = await slider.evaluate((element) => {
+      const input = element as HTMLInputElement;
+      const min = Number.parseFloat(input.min);
+      const max = Number.parseFloat(input.max);
+      const value = Number.parseFloat(input.value);
+      let containerText = "";
+      let current: HTMLElement | null = input.parentElement;
+      for (let depth = 0; current && depth < 3; depth += 1, current = current.parentElement) {
+        const text = current.innerText || current.textContent || "";
+        if (/\b(?:sec|seconds?|s)\b/i.test(text)) {
+          containerText = text;
+          break;
+        }
+      }
+      return { min, max, value, containerText };
+    });
+    if (!Number.isFinite(raw.min) || !Number.isFinite(raw.max) || !Number.isFinite(raw.value)) return null;
+    const displayedSeconds = parseDurationSeconds(raw.containerText);
+    if (displayedSeconds === undefined) return null;
+    const minSeconds = displayedSeconds - (raw.value - raw.min);
+    return { locator: slider, min: raw.min, max: raw.max, value: raw.value, minSeconds };
+  }
+
+  private async readDirectDurationRange(page: Page): Promise<number[]> {
+    const slider = await this.readDirectDurationSlider(page);
+    return slider ? buildDurationRange(slider.min, slider.max, slider.minSeconds) : [];
+  }
+
+  private parseDirectRadioCapabilities(labels: string[]): {
+    outputs: number[];
+    resolutions: string[];
+    videoModes: VideoMode[];
+  } {
+    const cleaned = labels.map(cleanCapabilityLabel);
+    const outputs = uniqueNumbers(cleaned.map(parseOutputCount).filter((value): value is number => value !== undefined && value >= 1 && value <= 4));
+    const resolutions = unique(cleaned.filter((text) => /^(?:\d{3,4}p|[124]k)$/i.test(text)).map((text) => text.toLowerCase()));
+    const videoModes: VideoMode[] = [];
+    if (cleaned.some((text) => /\bframes\b/i.test(text))) videoModes.push("frames");
+    if (cleaned.some((text) => /\bingredients\b/i.test(text))) videoModes.push("ingredients");
+    return { outputs, resolutions, videoModes };
+  }
+
+  private async inspectDirectWorkspace(page: Page): Promise<DirectWorkspaceCapabilities> {
+    if (!(await this.openDirectSettings(page))) {
+      throw new FlowError("ui_changed", "Could not open Flow Direct UI settings.");
+    }
+    const imageRadio = await this.findDirectRadio(page, (label) => /\bimage\b/i.test(label));
+    const initialMedia: MediaType = imageRadio && (await imageRadio.getAttribute("aria-checked")) === "true" ? "image" : "video";
+    try {
+      await this.clickDirectRadio(page, (label) => /\bimage\b/i.test(label), "Image mode");
+      const imageModels = await this.readDirectModels(page);
+      const imageRatios = await this.readDirectAspectRatios(page, "image");
+      const imageCaps = this.parseDirectRadioCapabilities(await visibleText(page.locator('[role="radio"]')));
+
+      await this.clickDirectRadio(page, (label) => /\bvideo\b/i.test(label), "Video mode");
+      const videoModels = await this.readDirectModels(page);
+      const originalVideoModel = videoModels.find((option) => option.selected);
+      const videoRatios = await this.readDirectAspectRatios(page, "video");
+      const initialVideoCaps = this.parseDirectRadioCapabilities(await visibleText(page.locator('[role="radio"]')));
+      let videoResolutions = initialVideoCaps.resolutions;
+      let durationSeconds = await this.readDirectDurationRange(page);
+
+      if (!durationSeconds.length || !videoResolutions.length) {
+        let switched = false;
+        for (const candidate of videoModels.filter((option) => !option.selected)) {
+          await this.selectDirectModel(page, candidate.id).catch(() => undefined);
+          switched = true;
+          if (!durationSeconds.length) durationSeconds = await this.readDirectDurationRange(page);
+          if (!videoResolutions.length) {
+            videoResolutions = this.parseDirectRadioCapabilities(await visibleText(page.locator('[role="radio"]'))).resolutions;
+          }
+          if (durationSeconds.length && videoResolutions.length) break;
+        }
+        if (switched && originalVideoModel) {
+          await this.selectDirectModel(page, originalVideoModel.id).catch(() => undefined);
+        }
+      }
+
+      const resolutionsByMedia: { image?: string[]; video?: string[] } = {
+        ...(imageCaps.resolutions.length ? { image: imageCaps.resolutions } : {}),
+        ...(videoResolutions.length ? { video: videoResolutions } : {}),
+      };
+      return {
+        models: { image: imageModels, video: videoModels },
+        ratios: { image: imageRatios, video: videoRatios },
+        outputs: { image: imageCaps.outputs, video: initialVideoCaps.outputs },
+        durationSeconds,
+        videoModes: initialVideoCaps.videoModes,
+        resolutionsByMedia,
+      };
+    } finally {
+      await this.clickDirectRadio(
+        page,
+        (label) => (initialMedia === "image" ? /\bimage\b/i : /\bvideo\b/i).test(label),
+        initialMedia,
+      ).catch(() => undefined);
+      await this.closeDirectSettings(page);
+    }
+  }
+
+  private async configureDirectGeneration(page: Page, request: GenerationRequest): Promise<void> {
+    if (!(await this.openDirectSettings(page))) {
+      throw new FlowError("ui_changed", "Could not open Flow Direct UI settings.");
+    }
+    try {
+      await this.clickDirectRadio(
+        page,
+        (label) => (request.mediaType === "video" ? /\bvideo\b/i : /\bimage\b/i).test(label),
+        `${request.mediaType} mode`,
+      );
+      if (request.mediaType === "video") {
+        const targetVideoMode = request.videoMode
+          ?? (request.startFrame || request.endFrame ? "frames" : request.referenceFiles.length > 0 ? "ingredients" : undefined);
+        if (targetVideoMode) {
+          await this.clickDirectRadio(
+            page,
+            (label) => (targetVideoMode === "frames" ? /\bframes\b/i : /\bingredients\b/i).test(label),
+            `video mode '${targetVideoMode}'`,
+          );
+        }
+      }
+      if (request.model && request.model !== "ui-default") {
+        await this.selectDirectModel(page, request.model);
+      }
+      if (request.aspectRatio && request.aspectRatio !== "ui-default") {
+        if (request.mediaType === "image") {
+          await this.selectDirectImageAspectRatio(page, request.aspectRatio);
+        } else {
+          await this.clickDirectRadio(
+            page,
+            (label) => parseAspectRatio(label) === request.aspectRatio,
+            `aspect ratio '${request.aspectRatio}'`,
+          );
+        }
+      }
+      if (request.resolution) {
+        const targetResolution = request.resolution.trim().toLowerCase();
+        await this.clickDirectRadio(
+          page,
+          (label) => label.toLowerCase() === targetResolution,
+          `resolution '${request.resolution}'`,
+        );
+      }
+      await this.clickDirectRadio(
+        page,
+        (label) => parseOutputCount(label) === request.outputs,
+        `output count 'x${request.outputs}'`,
+      );
+    } finally {
+      await this.closeDirectSettings(page);
+    }
+  }
+
+  private async applyDirectVideoDuration(page: Page, request: GenerationRequest): Promise<void> {
+    if (request.durationSeconds === undefined) return;
+    if (!(await this.openDirectSettings(page))) {
+      throw new FlowError("ui_changed", "Could not open Flow Direct UI settings to apply video duration.");
+    }
+    try {
+      const slider = await this.readDirectDurationSlider(page);
+      if (!slider) {
+        throw new FlowError(
+          "unsupported_option",
+          "The selected video model does not expose a duration slider in Flow Direct UI. Omit durationSeconds to use Flow's default duration.",
+        );
+      }
+      const targetValue = sliderValueForDuration(request.durationSeconds, slider.min, slider.max, slider.minSeconds);
+      if (targetValue === undefined) {
+        const allowed = buildDurationRange(slider.min, slider.max, slider.minSeconds);
+        throw new FlowError(
+          "unsupported_option",
+          `Duration ${request.durationSeconds}s is not offered by this model. Supported durations: ${allowed.join(", ")}s.`,
+        );
+      }
+      await slider.locator.fill(String(targetValue));
+      await page.waitForTimeout(150);
+      let actualValue = Number.parseFloat(await slider.locator.inputValue().catch(() => ""));
+      if (actualValue !== targetValue) {
+        await slider.locator.evaluate((element, value) => {
+          const input = element as HTMLInputElement;
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(input, String(value));
+          else input.value = String(value);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }, targetValue);
+        await page.waitForTimeout(150);
+        actualValue = Number.parseFloat(await slider.locator.inputValue().catch(() => ""));
+      }
+      if (actualValue !== targetValue) {
+        throw new FlowError(
+          "ui_changed",
+          `Flow Direct UI did not accept duration ${request.durationSeconds}s on the Length slider.`,
+        );
+      }
+    } finally {
+      await this.closeDirectSettings(page);
+    }
+  }
+
+  private async acceptRightsModal(page: Page): Promise<boolean> {
+    const rightsModal = page.locator('[role="dialog"]').filter({ hasText: /rights to use/i });
+    if (!(await firstVisible([rightsModal]))) return false;
+    const agree = await firstVisible([rightsModal.getByRole("button", { name: /^i agree$/i })]);
+    if (!agree) return false;
+    await agree.click();
+    await page.waitForTimeout(300);
+    return true;
+  }
+
+  private async countMatchingPickerOptions(dialog: Locator, filePath: string): Promise<{ ready: number; uploading: number; firstReady: Locator | null }> {
+    const options = dialog.locator('button[role="option"]');
+    const count = await options.count().catch(() => 0);
+    let ready = 0;
+    let uploading = 0;
+    let firstReady: Locator | null = null;
+    for (let index = 0; index < count; index += 1) {
+      const option = options.nth(index);
+      const text = await option.innerText().catch(() => "");
+      const match = matchPickerOptionLabel(text, filePath);
+      if (!match.matched) continue;
+      const rowText = (await option.textContent().catch(() => "")) ?? "";
+      const hasSpinner = await option.evaluate((el) =>
+        Boolean(el.querySelector('[role="progressbar"], mat-spinner, mat-progress-spinner, [aria-busy="true"]')),
+      ).catch(() => false);
+      if (match.uploading || hasSpinner || /processing(?:\.\.\.|…)?/i.test(rowText)) {
+        uploading += 1;
+      } else {
+        ready += 1;
+        firstReady ??= option;
+      }
+    }
+    return { ready, uploading, firstReady };
+  }
+
+  private async waitForPickerUploadsIdle(
+    page: Page,
+    dialog: Locator,
+    files: string[],
+    timeoutMs: number,
+    waitGalleryProcessing: boolean,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await this.acceptRightsModal(page);
+      const galleryProcessing = waitGalleryProcessing && await page.locator("body").evaluate((body) =>
+        /\bProcessing(?:\.\.\.|…)/i.test((body as HTMLElement).innerText || body.textContent || ""),
+      ).catch(() => false);
+      if (!galleryProcessing) {
+        let allReady = true;
+        for (const file of files) {
+          const state = await this.countMatchingPickerOptions(dialog, file);
+          if (!state.firstReady || state.uploading > 0) {
+            allReady = false;
+            break;
+          }
+        }
+        if (allReady) return;
+      }
+      await page.waitForTimeout(1_000);
+    }
+    throw new FlowError(
+      "generation_timeout",
+      `Timed out waiting for uploaded media (${files.map((file) => path.basename(file)).join(", ")}) to finish processing in Flow's asset picker.`,
+    );
+  }
+
+  private async ensurePickerAssetsUploaded(
+    page: Page,
+    dialog: Locator,
+    accountId: string,
+    files: string[],
+  ): Promise<void> {
+    const projectUrl = page.url();
+    const hashes = new Map<string, string>();
+    const toUpload: string[] = [];
+    for (const file of files) {
+      const hash = await fileSha256(file);
+      hashes.set(file, hash);
+      const cached = await this.store.hasUploadedAsset(accountId, projectUrl, hash);
+      const existing = cached ? await this.countMatchingPickerOptions(dialog, file) : null;
+      if (!cached || !existing?.firstReady) {
+        toUpload.push(file);
+      }
+    }
+    if (!toUpload.length) return;
+    await this.uploadFilesIntoPicker(page, dialog, toUpload);
+    await page.waitForTimeout(1_500);
+    const videoExts = new Set<string>(FLOW_ACCEPTED_VIDEO_EXTENSIONS);
+    const batchHasVideo = toUpload.some((file) => videoExts.has(path.extname(file).toLowerCase()));
+    await this.waitForPickerUploadsIdle(page, dialog, toUpload, batchHasVideo ? 180_000 : 45_000, batchHasVideo);
+    for (const file of toUpload) {
+      const hash = hashes.get(file);
+      if (hash) await this.store.recordUploadedAsset(accountId, projectUrl, hash, path.basename(file));
+    }
+  }
+
+  private async uploadFilesIntoPicker(page: Page, dialog: Locator, files: string[]): Promise<void> {
+    const uploadButton = await firstVisible([dialog.locator('button[aria-label="Upload media"]')]);
+    if (!uploadButton) throw new FlowError("ui_changed", "Could not find Flow's 'Upload media' button in the asset picker.");
+    const chooserPromise = page.waitForEvent("filechooser", { timeout: 10_000 });
+    await uploadButton.click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles(files);
+    const modalDeadline = Date.now() + 2_500;
+    while (Date.now() < modalDeadline) {
+      if (await this.acceptRightsModal(page)) break;
+      await page.waitForTimeout(250);
+    }
+    await page.waitForTimeout(1_000);
+  }
+
+  private async waitForChipReady(page: Page, chipsBefore: number): Promise<void> {
+    const chips = page.locator(
+      "flow-ingredient-bar flow-ingredient-chip, flow-ingredient-bar flow-image-ingredient-chip, flow-ingredient-bar flow-video-ingredient-chip",
+    );
+    const deadline = Date.now() + 8_000;
+    let added = false;
+    while (Date.now() < deadline) {
+      if ((await chips.count().catch(() => 0)) > chipsBefore) {
+        added = true;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+    if (!added) {
+      throw new FlowError("ui_changed", "Selected asset did not appear in Flow's prompt ingredient bar.");
+    }
+    const processingDeadline = Date.now() + 60_000;
+    while (Date.now() < processingDeadline) {
+      const chipText = await chips.evaluateAll((elements) => elements.map((el) => el.textContent ?? "").join(" ")).catch(() => "");
+      if (!/processing(?:\.\.\.|…)?|\buploading\b/i.test(chipText)) return;
+      await page.waitForTimeout(1_000);
+    }
+    throw new FlowError("generation_timeout", "Attached Flow ingredient chip remained busy after 60 seconds.");
+  }
+
+  private async attachDirectFrame(page: Page, accountId: string, slotName: "Start" | "End", filePath: string): Promise<void> {
+    const slotButton = await firstVisible([page.getByRole("button", { name: new RegExp(`^${slotName}$`) })]);
+    if (!slotButton) {
+      throw new FlowError("ui_changed", `Could not find the '${slotName}' frame slot button in Flow Frames mode.`);
+    }
+    await slotButton.click();
+    const dialog = page.locator('div[role="dialog"][aria-label="Add assets to the project"]');
+    await dialog.waitFor({ state: "visible", timeout: 10_000 });
+    await this.ensurePickerAssetsUploaded(page, dialog, accountId, [filePath]);
+    const state = await this.countMatchingPickerOptions(dialog, filePath);
+    if (!state.firstReady) {
+      throw new FlowError("ui_changed", `Uploaded frame '${path.basename(filePath)}' was not found in Flow's asset picker.`);
+    }
+    await state.firstReady.scrollIntoViewIfNeeded();
+    await state.firstReady.click();
+    await dialog.waitFor({ state: "hidden", timeout: 5_000 }).catch(async () => {
+      const close = await firstVisible([dialog.locator('button[aria-label="Close"]')]);
+      await close?.click().catch(() => undefined);
+    });
+    await page.waitForTimeout(300);
+  }
+
+  private async attachDirectReferences(page: Page, request: GenerationRequest): Promise<void> {
+    const isFramesMode = request.mediaType === "video"
+      && (request.videoMode === "frames" || Boolean(request.startFrame || request.endFrame));
+    if (isFramesMode) {
+      const startFile = request.startFrame ?? request.referenceFiles[0];
+      const endFile = request.endFrame ?? request.referenceFiles[1];
+      const frameFiles = [startFile, endFile].filter((file): file is string => Boolean(file));
+      if (!frameFiles.length) return;
+      for (const file of frameFiles) await access(file);
+      if (startFile) await this.attachDirectFrame(page, request.accountId, "Start", startFile);
+      if (endFile) await this.attachDirectFrame(page, request.accountId, "End", endFile);
+      return;
+    }
+
+    if (!request.referenceFiles.length) return;
+    for (const file of request.referenceFiles) await access(file);
+    const openPicker = async (): Promise<Locator> => {
+      const dialog = page.locator('div[role="dialog"][aria-label="Add assets to the project"]');
+      if (await firstVisible([dialog])) return dialog;
+      const addButton = await firstVisible([page.locator('button[aria-label="Add ingredients to the prompt box"]')]);
+      if (!addButton) {
+        throw new FlowError("ui_changed", "Could not find 'Add ingredients to the prompt box' in Flow Direct UI.");
+      }
+      await addButton.click();
+      await dialog.waitFor({ state: "visible", timeout: 10_000 });
+      return dialog;
+    };
+
+    const dialog = await openPicker();
+    await this.ensurePickerAssetsUploaded(page, dialog, request.accountId, request.referenceFiles);
+    for (const file of request.referenceFiles) {
+      const activeDialog = await openPicker();
+      const state = await this.countMatchingPickerOptions(activeDialog, file);
+      if (!state.firstReady) {
+        throw new FlowError("ui_changed", `Uploaded media '${path.basename(file)}' was not found in Flow's asset picker.`);
+      }
+      const chipsBefore = await page
+        .locator("flow-ingredient-bar flow-ingredient-chip, flow-ingredient-bar flow-image-ingredient-chip, flow-ingredient-bar flow-video-ingredient-chip")
+        .count()
+        .catch(() => 0);
+      await state.firstReady.scrollIntoViewIfNeeded();
+      await state.firstReady.click();
+      await this.waitForChipReady(page, chipsBefore);
+    }
+    const close = await firstVisible([dialog.locator('button[aria-label="Close"]')]);
+    if (close) {
+      await close.click().catch(() => undefined);
+      await page.waitForTimeout(200);
+    }
   }
 
   private async openProject(page: Page, projectName?: string): Promise<void> {
@@ -542,8 +1232,10 @@ export class FlowAdapter {
     if (await firstVisible([this.promptLocator(page)])) return;
 
     await Promise.race([
-      page.locator('a[href*="/tools/flow/project/"]').first().waitFor({ state: "visible", timeout: 8_000 }),
+      page.locator('a[href*="/tools/flow/project/"], a[href*="/project/"]').first().waitFor({ state: "visible", timeout: 8_000 }),
       page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last()
+        .waitFor({ state: "visible", timeout: 8_000 }),
+      page.getByRole("button", { name: /new project|create project|start.*project|新建项目|创建项目|nuevo proyecto|crear proyecto/i }).first()
         .waitFor({ state: "visible", timeout: 8_000 }),
     ]).catch(() => undefined);
 
@@ -560,7 +1252,7 @@ export class FlowAdapter {
     }
 
     const recentProject = await firstVisible([
-      page.locator('a[href*="/tools/flow/project/"]').last(),
+      page.locator('a[href*="/tools/flow/project/"], a[href*="/project/"]').first(),
     ]);
     if (recentProject) {
       await recentProject.click();
@@ -568,10 +1260,10 @@ export class FlowAdapter {
     }
 
     const create = await firstVisible([
-      page.getByRole("button", { name: /new project|create project|start.*project/i }),
+      page.getByRole("button", { name: /new project|create project|start.*project|新建项目|创建项目/i }),
       page.getByRole("button", { name: /nuevo proyecto|crear proyecto/i }),
       page.locator("button").filter({ has: page.locator("i", { hasText: /^add_2$/ }) }).last(),
-      page.getByText(/\+\s*new project|new project/i),
+      page.getByText(/\+\s*new project|new project|新建项目/i),
     ]);
     if (!create) {
       throw new FlowError(
@@ -885,35 +1577,67 @@ export class FlowAdapter {
     }
   }
 
-  private async ensureAgentAutoApprove(page: Page): Promise<void> {
+  private async ensureAgentAutoApprove(page: Page): Promise<boolean> {
     await page.keyboard.press("Escape").catch(() => undefined);
-    const openSettings = async (): Promise<Locator> => {
-      const alreadyOpen = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
-      if (alreadyOpen) return alreadyOpen;
-      const settings = await firstVisible([
-        page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }).last(),
-      ]);
-      if (!settings) {
-        throw new FlowError("ui_changed", "Flow Agent settings could not be opened to disable repeated credit confirmations.");
-      }
-      await settings.click();
-      await page.waitForTimeout(300);
-      const radio = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
-      if (!radio) {
-        throw new FlowError("ui_changed", "Flow Agent settings did not expose the language-independent AUTO_APPROVE option.");
-      }
-      return radio;
-    };
     const closeSettings = async (): Promise<void> => {
-      const close = await firstVisible([
-        page.locator("button").filter({ has: page.locator("i", { hasText: /^close$/ }) }).last(),
-      ]);
-      if (close) await close.click();
+      const close = await lastVisible(
+        page.locator("button").filter({ has: page.locator("i", { hasText: /^close$/ }) }),
+      );
+      if (close) await close.click().catch(() => undefined);
       else await page.keyboard.press("Escape").catch(() => undefined);
       await page.waitForTimeout(200);
     };
+    const waitForRadio = async (timeoutMs: number): Promise<Locator | null> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const radio = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
+        if (radio) return radio;
+        await page.waitForTimeout(200);
+      }
+      return firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
+    };
+    const collectSettingsTriggers = async (): Promise<Locator[]> => {
+      const triggers: Locator[] = [];
+      for (const iconPattern of [/^tune$/, /^settings_2$/]) {
+        const buttons = page.locator("button").filter({ has: page.locator("i", { hasText: iconPattern }) });
+        const count = await buttons.count().catch(() => 0);
+        for (let index = count - 1; index >= 0; index -= 1) {
+          const candidate = buttons.nth(index);
+          if (await candidate.isVisible().catch(() => false)) triggers.push(candidate);
+        }
+      }
+      return triggers;
+    };
+    const openSettings = async (waitMs: number, required: boolean): Promise<Locator | null> => {
+      const deadline = Date.now() + waitMs;
+      let triggers: Locator[] = [];
+      while (true) {
+        const alreadyOpen = await firstVisible([page.locator('[role="radio"][value="AUTO_APPROVE"]')]);
+        if (alreadyOpen) return alreadyOpen;
+        triggers = await collectSettingsTriggers();
+        if (triggers.length > 0 || Date.now() >= deadline) break;
+        await page.waitForTimeout(250);
+      }
+      if (!triggers.length) {
+        if (required) {
+          throw new FlowError("ui_changed", "Flow Agent settings could not be opened to disable repeated credit confirmations.");
+        }
+        return null;
+      }
+      for (const trigger of triggers) {
+        await trigger.click().catch(() => undefined);
+        const radio = await waitForRadio(800);
+        if (radio) return radio;
+        await closeSettings();
+      }
+      if (required) {
+        throw new FlowError("ui_changed", "Flow Agent settings did not expose the language-independent AUTO_APPROVE option.");
+      }
+      return null;
+    };
 
-    let autoApprove = await openSettings();
+    let autoApprove = await openSettings(3_000, false);
+    if (!autoApprove) return false;
     if (await autoApprove.getAttribute("aria-checked") !== "true") {
       await autoApprove.click();
       const save = await lastVisible(page.locator("button:not([role])").filter({ hasNot: page.locator("i") }));
@@ -924,12 +1648,13 @@ export class FlowAdapter {
       await page.waitForTimeout(500);
       if (await autoApprove.isVisible().catch(() => false)) await closeSettings();
 
-      autoApprove = await openSettings();
-      if (await autoApprove.getAttribute("aria-checked") !== "true") {
+      autoApprove = await openSettings(2_000, true);
+      if (!autoApprove || await autoApprove.getAttribute("aria-checked") !== "true") {
         throw new FlowError("generation_failed", "Flow did not persist its AUTO_APPROVE credit-confirmation setting after Save.");
       }
     }
     await closeSettings();
+    return true;
   }
 
   private async clickGenerate(page: Page, mediaType: MediaType, mediaBaseline: number): Promise<void> {
@@ -939,6 +1664,7 @@ export class FlowAdapter {
     const checkIcons = page.locator("i.google-symbols").filter({ hasText: /^check$/ });
     const approvalBaseline = await visibleCount(checkIcons);
     const button = await firstVisible([
+      page.locator('button[aria-label="Start generation"]'),
       page.locator("button").filter({ has: page.locator("i", { hasText: /^arrow_forward$/ }) }).last(),
       page.getByRole("button", { name: /^generate(?: image| video)?$/i }).last(),
       page.getByRole("button", { name: /^(?:crear|generar)$/i }).last(),
@@ -975,34 +1701,63 @@ export class FlowAdapter {
       const confirm = await lastVisible(dialog.locator("button"));
       if (confirm && await confirm.isEnabled().catch(() => false)) {
         const icon = await confirm.locator("i").innerText().catch(() => "");
-        if (!/^close$/i.test(icon.trim())) await confirm.click();
+        const text = (await confirm.innerText().catch(() => "")).trim();
+        if (!/^close$/i.test(icon.trim()) && !/^(?:close|cancel)$/i.test(text)) await confirm.click();
       }
     }
   }
 
   private mediaLocator(page: Page, type: MediaType): Locator {
-    if (type === "video") return page.locator("video");
-    return page.locator('img[src^="blob:"], img[src*="googleusercontent"], img[src*="ggpht"]');
+    if (type === "video") return page.locator("video, flow-video-tile img.thumbnail.fluid-media, flow-video-tile img.fluid-media");
+    return page.locator('img.image.fluid-image, img[src*="/asb/"], img[src*="flow-content.google/image/"], img[src^="blob:"], img[src*="googleusercontent"], img[src*="ggpht"]');
+  }
+
+  private async readFailedTiles(page: Page): Promise<{ count: number; latestMessage?: string }> {
+    const messages = await page.locator("flow-video-tile, flow-image-tile").evaluateAll((elements) =>
+      elements
+        .map((el) => (el.textContent ?? "").replace(/\s+/g, " ").trim())
+        .filter((text) => /\bwarning\s+failed\b|\bour policies prevent\b|\byou will be refunded\b|\bgeneration failed\b|\bblocked by policy\b/i.test(text)),
+    ).catch(() => [] as string[]);
+    const latest = messages[0]?.slice(0, 320);
+    return { count: messages.length, ...(latest ? { latestMessage: latest } : {}) };
   }
 
   private async mediaSnapshots(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
-    return this.mediaLocator(page, type).evaluateAll((elements) => elements.map((element, index) => {
+    const raw = await this.mediaLocator(page, type).evaluateAll(
+      (elements, params: { targetType: MediaType; flowTileMinWidth: number; legacyImageMinWidth: number }) => elements.map((element, index) => {
+      const { targetType, flowTileMinWidth, legacyImageMinWidth } = params;
+      const src = element instanceof HTMLImageElement
+        ? (element.currentSrc || element.getAttribute("src") || "")
+        : element instanceof HTMLVideoElement
+          ? (element.currentSrc || element.getAttribute("src") || "")
+          : "";
+      const insideIngredientBar = Boolean(element.closest("flow-ingredient-bar"));
+      const insideDialog = Boolean(element.closest('[role="dialog"]'));
+      const insideVideoTile = Boolean(element.closest("flow-video-tile"));
+      const isAvatar = element instanceof HTMLImageElement && (
+        Boolean(element.closest('[class*="gb_"]'))
+        || /\b(?:ogw\/|ring\/pr_)/i.test(src)
+        || /\bgb_/i.test(element.className)
+      );
+      if (insideIngredientBar || insideDialog || isAvatar) return null;
+      if (targetType === "image" && insideVideoTile) return null;
+
       const keys: string[] = [];
       let sourceUrl: string | undefined;
-      const addUrl = (raw: string | null | undefined) => {
-        if (!raw) return;
+      const addUrl = (rawUrl: string | null | undefined) => {
+        if (!rawUrl) return;
         try {
-          sourceUrl ??= new URL(raw, window.location.href).href;
+          sourceUrl ??= new URL(rawUrl, window.location.href).href;
         } catch {
-          // Identity fallback below still applies.
+          return;
         }
-        keys.push(`url:${raw}`);
-        if (!raw.startsWith("blob:")) {
+        keys.push(`url:${rawUrl}`);
+        if (!rawUrl.startsWith("blob:")) {
           try {
-            const parsed = new URL(raw, window.location.href);
+            const parsed = new URL(rawUrl, window.location.href);
             const originalParameterCount = [...parsed.searchParams].length;
             for (const name of [...parsed.searchParams.keys()]) {
-              if (/^(?:x-goog-|signature$|sig$|expire$|expires$|token$|key-pair-id$)/i.test(name)) {
+              if (/^(?:x-goog-|signature$|sig$|expire$|expires$|token$|key-pair-id$|keyname$)/i.test(name)) {
                 parsed.searchParams.delete(name);
               }
             }
@@ -1012,7 +1767,7 @@ export class FlowAdapter {
               keys.push(`url-stable:${parsed.toString()}`);
             }
           } catch {
-            // The exact value above remains a usable identity.
+            return;
           }
         }
       };
@@ -1041,11 +1796,35 @@ export class FlowAdapter {
         keys.push(html.dataset.flowMcpAssetKey);
       }
 
+      const isFlowTileImage = element instanceof HTMLImageElement && (src.includes("/asb/") || src.includes("flow-content.google/image/"));
+      const tile = element.closest("flow-video-tile, flow-image-tile, [data-media-id], [data-asset-id], [data-generation-id]");
+      const tileText = (tile?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const stillGenerating = /processing(?:\.\.\.|…)?|\b\d{1,3}%/i.test(tileText);
+
       const ready = element instanceof HTMLVideoElement
         ? element.readyState >= 1 && Number.isFinite(element.duration) && element.duration > 0
-        : element instanceof HTMLImageElement && element.complete && element.naturalWidth >= 256;
+        : element instanceof HTMLImageElement && element.complete && !stillGenerating && (
+          isFlowTileImage ? element.naturalWidth >= flowTileMinWidth : element.naturalWidth >= legacyImageMinWidth
+        );
       return { index, keys: [...new Set(keys)], ready, ...(sourceUrl ? { sourceUrl } : {}) };
-    }));
+    }).filter((entry): entry is NonNullable<typeof entry> => entry !== null),
+      { targetType: type, flowTileMinWidth: FLOW_TILE_MIN_WIDTH, legacyImageMinWidth: LEGACY_IMAGE_MIN_WIDTH },
+    );
+
+    return raw.map((snapshot) => {
+      const asbKeys = snapshot.keys
+        .filter((key) => key.startsWith("url:"))
+        .map((key) => normalizeAsbUrlKey(key.slice(4)))
+        .filter((key): key is string => Boolean(key));
+      if (snapshot.sourceUrl) {
+        const fromSource = normalizeAsbUrlKey(snapshot.sourceUrl);
+        if (fromSource) asbKeys.push(fromSource);
+      }
+      return {
+        ...snapshot,
+        keys: [...new Set([...snapshot.keys, ...asbKeys])],
+      };
+    });
   }
 
   private async stableMediaBaseline(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
@@ -1069,12 +1848,26 @@ export class FlowAdapter {
     baselineKeys: string[],
     expectedCount: number,
     timeoutSeconds: number,
+    baselineFailureCount = 0,
   ): Promise<MediaSnapshot[] | null> {
     const deadline = Date.now() + timeoutSeconds * 1_000;
+    const isDirect = (await this.detectUiMode(page)) === "direct";
     while (Date.now() < deadline) {
-      const body = (await page.locator("body").innerText().catch(() => "")).slice(-10_000);
-      if (FAILURE_TEXT.test(body)) {
-        throw new FlowError("generation_failed", "Flow reported that the generation failed or requires attention.");
+      if (isDirect) {
+        const failedTiles = await this.readFailedTiles(page);
+        if (failedTiles.count > baselineFailureCount) {
+          throw new FlowError(
+            "generation_failed",
+            failedTiles.latestMessage
+              ? `Flow generation failed: ${failedTiles.latestMessage}`
+              : "Flow reported that the generation failed.",
+          );
+        }
+      } else {
+        const body = (await page.locator("body").innerText().catch(() => "")).slice(-10_000);
+        if (FAILURE_TEXT.test(body)) {
+          throw new FlowError("generation_failed", "Flow reported that the generation failed or requires attention.");
+        }
       }
       const media = this.mediaLocator(page, type);
       await media.evaluateAll((elements) => {
@@ -1088,7 +1881,8 @@ export class FlowAdapter {
       const candidates = selectNewMedia(await this.mediaSnapshots(page, type), baselineKeys);
       const readiness = await Promise.all(candidates.map(async (candidate) => ({
         candidate,
-        ready: candidate.ready || await this.isMediaSourceReady(page, candidate, type),
+        ready: candidate.ready
+          || (!isFlowTileThumbnailUrl(candidate.sourceUrl) && await this.isMediaSourceReady(page, candidate, type)),
       })));
       const ready = readiness.filter((entry) => entry.ready).map((entry) => entry.candidate);
       if (ready.length >= expectedCount) {
@@ -1126,6 +1920,7 @@ export class FlowAdapter {
     await surface.dispatchEvent("contextmenu", { button: 2 });
     await page.waitForTimeout(300);
     const menuVisible = await firstVisible([
+      page.locator('[role="menuitem"]').filter({ hasText: /download/i }),
       page.locator('[role="menuitem"]').filter({ has: page.locator("i.google-symbols", { hasText: /^download$/ }) }),
       page.locator('[role="menu"]'),
     ]);
@@ -1157,10 +1952,12 @@ export class FlowAdapter {
     await this.openAssetMenu(page, media);
     const download = await firstVisible([
       page.locator('[role="menuitem"]').filter({ has: page.locator("i.google-symbols", { hasText: /^download$/ }) }),
+      page.locator('[role="menuitem"]').filter({ hasText: /download/i }),
     ]);
     if (download) {
-      if (await download.getAttribute("aria-haspopup")) await download.hover({ force: true });
-      else await download.click().catch(() => undefined);
+      const hasPopup = await download.getAttribute("aria-haspopup");
+      if (!hasPopup) return [];
+      await download.hover({ force: true });
       await page.waitForTimeout(400);
     }
     const entries: AssetMenuEntry[] = [];
@@ -1255,14 +2052,140 @@ export class FlowAdapter {
     return resolved;
   }
 
+  private async pickOriginalDownloadOption(
+    page: Page,
+    preferredResolution?: string,
+    requireExplicitDownloadMatch = false,
+  ): Promise<Locator | null> {
+    const items = page.locator('[role="menuitem"], [role="option"]');
+    const count = await items.count().catch(() => 0);
+    const enabled: Array<{ locator: Locator; text: string }> = [];
+    for (let index = 0; index < count; index += 1) {
+      const locator = items.nth(index);
+      if (!(await locator.isVisible().catch(() => false))) continue;
+      const text = (await locator.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      const disabled = await locator.evaluate((element) =>
+        element.getAttribute("aria-disabled") === "true"
+          || element.hasAttribute("data-disabled")
+          || (element instanceof HTMLButtonElement && element.disabled),
+      ).catch(() => false);
+      if (!disabled) enabled.push({ locator, text });
+    }
+    if (!enabled.length) return null;
+    if (preferredResolution) {
+      const targetId = normalizeUpscaleId(preferredResolution);
+      const exactRes = enabled.find((entry) => normalizeUpscaleId(entry.text) === targetId);
+      if (exactRes) return exactRes.locator;
+    }
+    const explicitOriginal = enabled.find((entry) => /\boriginal\b/i.test(entry.text));
+    if (explicitOriginal) return explicitOriginal.locator;
+    const upscaleOptions = extractUpscaleOptions(enabled.map((entry) => ({ text: entry.text })));
+    const originalByKind = upscaleOptions.find((option) => option.kind === "original" && option.available);
+    if (originalByKind) {
+      return enabled.find((entry) => normalizeUpscaleId(entry.text) === originalByKind.id)?.locator ?? null;
+    }
+    const nonUpscale = enabled.filter((entry) => !/upscal|gif|animated|delete|trash|remove|share|copy|rename|favorite|like|reuse|prompt|flag|report|feedback|^download$|^open$|^edit$/i.test(entry.text));
+    const withResolution = nonUpscale.find((entry) => /\b(?:\d{3,4}p|[124]k)\b/i.test(entry.text));
+    if (withResolution) return withResolution.locator;
+    if (requireExplicitDownloadMatch) return null;
+    return nonUpscale[0]?.locator ?? null;
+  }
+
+  private async downloadViaUi(page: Page, job: FlowJob, media: Locator, offset: number, assetCount: number): Promise<string> {
+    await this.dismissOverlays(page);
+    await media.scrollIntoViewIfNeeded();
+    const clickAndCapture = async (trigger: Locator, allowSubmenu: boolean): Promise<Download | null> => {
+      const downloadWait = page.waitForEvent("download", { timeout: 60_000 }).catch(() => null);
+      await trigger.click();
+      if (!allowSubmenu) return await downloadWait;
+      const firstResult = await Promise.race([
+        downloadWait,
+        page.waitForTimeout(1_000).then(() => "pending" as const),
+      ]);
+      if (firstResult && firstResult !== "pending") return firstResult;
+      const submenuOption = await this.pickOriginalDownloadOption(page, job.resolution, true);
+      if (submenuOption) {
+        await submenuOption.click();
+      }
+      return await downloadWait;
+    };
+
+    let download: Download | null = null;
+    await media.hover().catch(() => undefined);
+    await page.waitForTimeout(200);
+    const tile = await firstVisible([
+      media.locator("xpath=ancestor::*[self::flow-video-tile or self::flow-image-tile][1]"),
+      media.locator("xpath=ancestor::*[@data-media-id or @data-asset-id or @data-generation-id][1]"),
+    ]);
+    const hotbarDownload = tile ? await firstVisible([tile.locator('button[aria-label="Download"]')]) : null;
+    const hotbarInteractive = hotbarDownload
+      ? await hotbarDownload.evaluate((el) => {
+        let cur: Element | null = el;
+        while (cur) {
+          const style = window.getComputedStyle(cur);
+          if (Number.parseFloat(style.opacity || "1") < 0.1 || style.pointerEvents === "none") return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      }).catch(() => false)
+      : false;
+    if (hotbarDownload && hotbarInteractive) {
+      download = await clickAndCapture(hotbarDownload, true);
+    }
+
+    if (!download) {
+      await this.openAssetMenu(page, media);
+      const menuItem = await firstVisible([
+        page.locator('[role="menuitem"]').filter({ has: page.locator("i.google-symbols", { hasText: /^download$/ }) }),
+        page.locator('[role="menuitem"]').filter({ hasText: /download/i }),
+      ]);
+      if (!menuItem) {
+        throw new FlowError("download_failed", "Could not find Flow's Download action for the tracked gallery asset.");
+      }
+      if (await menuItem.getAttribute("aria-haspopup")) {
+        await menuItem.hover({ force: true });
+        await page.waitForTimeout(300);
+        const submenuOption = await this.pickOriginalDownloadOption(page, job.resolution);
+        if (!submenuOption) {
+          throw new FlowError("download_failed", "Flow's Download submenu did not offer an original download option.");
+        }
+        download = await clickAndCapture(submenuOption, false);
+      } else {
+        download = await clickAndCapture(menuItem, true);
+      }
+    }
+
+    await this.dismissOverlays(page);
+    if (!download) {
+      throw new FlowError("download_failed", "Flow did not start a browser download for the tracked gallery asset.");
+    }
+    await mkdir(job.outputDirectory, { recursive: true });
+    const suggested = download.suggestedFilename();
+    const extension = path.extname(suggested) || (job.mediaType === "video" ? ".mp4" : ".png");
+    const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
+    const suffix = assetCount > 1 ? `-${offset + 1}` : "";
+    const destination = path.join(job.outputDirectory, `${stem}-${job.id.slice(0, 8)}${suffix}${extension}`);
+    await download.saveAs(destination);
+    return destination;
+  }
+
   private async downloadTracked(page: Page, job: FlowJob): Promise<void> {
     await mkdir(job.outputDirectory, { recursive: true });
+    const media = this.mediaLocator(page, job.mediaType);
     const tracked = this.resolveTrackedMedia(await this.mediaSnapshots(page, job.mediaType), job);
     const assetCount = tracked.length;
     const downloaded: string[] = [];
 
     for (let offset = 0; offset < assetCount; offset += 1) {
       const targetSnapshot = tracked[offset]!;
+      const targetLocator = media.nth(targetSnapshot.index);
+      const isTileImg = job.mediaType === "video"
+        && (await targetLocator.evaluate((el) => el.tagName === "IMG").catch(() => false));
+      if (isTileImg || isFlowTileThumbnailUrl(targetSnapshot.sourceUrl)) {
+        downloaded.push(await this.downloadViaUi(page, job, targetLocator, offset, assetCount));
+        continue;
+      }
       if (!targetSnapshot.sourceUrl) {
         throw new FlowError("download_failed", "The tracked Flow asset has no downloadable source URL.");
       }

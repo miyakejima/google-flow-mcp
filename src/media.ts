@@ -21,7 +21,7 @@ export function mediaExtension(contentType: string, type: MediaType): string {
   return extensions[normalized ?? ""] ?? (type === "video" ? ".mp4" : ".png");
 }
 
-async function sha256(file: string): Promise<string> {
+export async function fileSha256(file: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash("sha256");
     const stream = createReadStream(file);
@@ -35,7 +35,7 @@ export async function probeMedia(file: string): Promise<MediaProbe> {
   const info = await stat(file);
   const base: MediaProbe = {
     sizeBytes: info.size,
-    sha256: await sha256(file),
+    sha256: await fileSha256(file),
     ffprobeAvailable: false,
   };
 
