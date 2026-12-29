@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { FlowError } from "./errors.js";
+import { isFlowUrl } from "./navigation.js";
 import { validateAccountId } from "./paths.js";
 import { FlowStore } from "./store.js";
 import { FLOW_URL } from "./types.js";
@@ -154,7 +155,7 @@ export class BrowserManager {
       const browser = await chromium.connectOverCDP(session.endpoint);
       const context = browser.contexts()[0];
       if (!context) return null;
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+      const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
         ?? context.pages()[0]
         ?? (await context.newPage());
       this.preparePage(page);
@@ -200,7 +201,7 @@ export class BrowserManager {
         const browser = await chromium.connectOverCDP(account.cdpUrl);
         const context = browser.contexts()[0];
         if (!context) throw new FlowError("browser_error", `No browser context was exposed at ${account.cdpUrl}.`);
-        const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+        const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
           ?? (await context.newPage());
         this.preparePage(page);
         this.browsers.set(accountId, { context, page, close: async () => undefined });
@@ -226,6 +227,7 @@ export class BrowserManager {
         "--profile-directory=Default",
         "--no-first-run",
         "--no-default-browser-check",
+        "--window-size=1440,900",
         ...(process.env.FLOW_MCP_HEADLESS === "1" || account.headlessAfterLogin ? ["--headless=new"] : []),
         `--app=${FLOW_URL}`,
       ];
@@ -246,7 +248,7 @@ export class BrowserManager {
         await closeManagedBrowser(browser, processHandle);
         throw new FlowError("browser_error", "Managed Chromium started without a usable browser context.");
       }
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+      const page = context.pages().find((candidate) => isFlowUrl(candidate.url()))
         ?? context.pages()[0]
         ?? (await context.newPage());
       this.preparePage(page);

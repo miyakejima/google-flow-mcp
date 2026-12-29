@@ -100,3 +100,17 @@ test("CDP account attachment is localhost-only and persisted", async (context) =
     /localhost/,
   );
 });
+
+test("uploaded asset cache keys by account, canonical project URL, and sha256", async (context) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), "flow-mcp-uploads-"));
+  context.after(async () => rm(temporary, { recursive: true, force: true }));
+  const store = new FlowStore(temporary);
+  const project = "https://flow.google.com/project/abc-123";
+  const editUrl = "https://flow.google.com/project/abc-123/edit/clip-9";
+
+  assert.equal(await store.hasUploadedAsset("chromium", project, "deadbeef"), false);
+  await store.recordUploadedAsset("chromium", editUrl, "deadbeef", "ref.mp4");
+  assert.equal(await store.hasUploadedAsset("chromium", project, "deadbeef"), true);
+  assert.equal(await store.hasUploadedAsset("chromium", project, "cafebabe"), false);
+  assert.equal(await store.hasUploadedAsset("other", project, "deadbeef"), false);
+});

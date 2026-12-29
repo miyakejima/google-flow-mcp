@@ -8,7 +8,7 @@ import { BrowserManager } from "./browser-manager.js";
 import { CookieBridge } from "./cookie-bridge.js";
 import { errorText, FlowError } from "./errors.js";
 import { FlowAdapter } from "./flow-adapter.js";
-import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
+import { requireAbsoluteDirectory, validateReferenceFiles } from "./paths.js";
 import { FlowStore } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
 
@@ -267,7 +267,11 @@ server.registerTool(
       flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
       model: z.string().default("ui-default").describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-flash, veo-3-1-lite, veo-3-1-fast, or veo-3-1-quality. Exact visible labels are also accepted. Use ui-default to keep the selected model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact video aspect ratio returned by flow_inspect_account, or ui-default."),
-      durationSeconds: z.number().int().min(1).max(120).optional().describe("Requested clip length only when flow_inspect_account reports that exact value in visibleDurations. Omit when the current Flow Agent UI exposes no duration control."),
+      durationSeconds: z.number().int().min(1).max(120).optional().describe("Requested clip length only when flow_inspect_account reports that exact value in visibleDurations. Omit when the current Flow UI exposes no duration control or to keep the duration auto-matched to a reference video."),
+      videoMode: z.enum(["ingredients", "frames"]).optional().describe("Video sub-mode in Flow Direct UI: 'ingredients' (reference images and/or .mp4/.mov videos carrying motion and audio) or 'frames' (startFrame/endFrame images)."),
+      startFrame: z.string().optional().describe("Absolute path to a local image for the Start frame slot (Frames mode only)."),
+      endFrame: z.string().optional().describe("Absolute path to a local image for the End frame slot (Frames mode only)."),
+      resolution: z.string().max(40).optional().describe("Optional live resolution reported by flow_inspect_account (for example '360p' or '720p' for Omni 1.2 Flash)."),
       outputs: z.number().int().min(1).max(4).default(1).describe("Number of generated video outputs requested from Flow. Credits are typically charged per generation."),
       referenceFiles,
       upscale: upscale.default("none"),
@@ -281,21 +285,53 @@ server.registerTool(
   },
   async (input) => {
     try {
+      if (input.videoMode === "ingredients" && (input.startFrame || input.endFrame)) {
+        throw new FlowError(
+          "validation_error",
+          "startFrame and endFrame cannot be used with videoMode 'ingredients'.",
+          ["Use videoMode 'frames' for startFrame/endFrame, or pass reference images/videos in referenceFiles."],
+        );
+      }
+      const effectiveVideoMode = input.videoMode ?? (input.startFrame || input.endFrame ? "frames" : undefined);
+      if (effectiveVideoMode === "frames" && input.referenceFiles.length > 2) {
+        throw new FlowError(
+          "validation_error",
+          "videoMode 'frames' accepts at most 2 referenceFiles (Start and End frames).",
+        );
+      }
+      if (effectiveVideoMode === "frames" && (input.startFrame || input.endFrame) && input.referenceFiles.length > 0) {
+        throw new FlowError(
+          "validation_error",
+          "Do not combine startFrame/endFrame with referenceFiles in videoMode 'frames'.",
+        );
+      }
+      const startFrame = input.startFrame
+        ? validateReferenceFiles([input.startFrame], "video", "frames")[0]!
+        : undefined;
+      const endFrame = input.endFrame
+        ? validateReferenceFiles([input.endFrame], "video", "frames")[0]!
+        : undefined;
+      const validatedReferences = validateReferenceFiles(input.referenceFiles, "video", effectiveVideoMode);
+      const outputDir = requireAbsoluteDirectory(input.outputDirectory);
       const account = await store.requireConnectedAccount(input.accountId);
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "video",
         prompt: input.prompt,
         outputs: input.outputs,
-        referenceFiles: assertExistingFiles(input.referenceFiles),
+        referenceFiles: validatedReferences,
         upscale: input.upscale,
-        outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
+        outputDirectory: outputDir,
         download: input.download,
         timeoutSeconds: input.timeoutSeconds,
         ...(input.flowProject ? { flowProject: input.flowProject } : {}),
         ...(input.model !== "ui-default" ? { model: input.model } : {}),
         ...(input.aspectRatio !== "ui-default" ? { aspectRatio: input.aspectRatio } : {}),
         ...(input.durationSeconds ? { durationSeconds: input.durationSeconds } : {}),
+        ...(effectiveVideoMode ? { videoMode: effectiveVideoMode } : {}),
+        ...(startFrame ? { startFrame } : {}),
+        ...(endFrame ? { endFrame } : {}),
+        ...(input.resolution ? { resolution: input.resolution } : {}),
         ...(input.fileName ? { fileName: input.fileName } : {}),
       };
       return ok(await flow.generate(request));
@@ -328,15 +364,17 @@ server.registerTool(
   },
   async (input) => {
     try {
+      const validatedReferences = validateReferenceFiles(input.referenceFiles, "image");
+      const outputDir = requireAbsoluteDirectory(input.outputDirectory);
       const account = await store.requireConnectedAccount(input.accountId);
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "image",
         prompt: input.prompt,
         outputs: input.outputs,
-        referenceFiles: assertExistingFiles(input.referenceFiles),
+        referenceFiles: validatedReferences,
         upscale: "none",
-        outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
+        outputDirectory: outputDir,
         download: input.download,
         timeoutSeconds: input.timeoutSeconds,
         ...(input.flowProject ? { flowProject: input.flowProject } : {}),

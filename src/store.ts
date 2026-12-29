@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { FlowError } from "./errors.js";
+import { canonicalFlowProjectUrl } from "./navigation.js";
 import { validateAccountId } from "./paths.js";
 import type { AccountConnectionStatus, AccountOptions, AccountRecord, AccountsFile, FlowJob, GenerationRequest, JobStatus } from "./types.js";
 
@@ -38,7 +39,9 @@ export class FlowStore {
   readonly jobsDir: string;
   readonly diagnosticsDir: string;
   private readonly accountsFile: string;
+  private readonly uploadsFile: string;
   private accountsTail: Promise<void> = Promise.resolve();
+  private uploadsTail: Promise<void> = Promise.resolve();
 
   constructor(dataDir = platformDataDir()) {
     this.dataDir = path.resolve(dataDir);
@@ -46,6 +49,7 @@ export class FlowStore {
     this.jobsDir = path.join(this.dataDir, "jobs");
     this.diagnosticsDir = path.join(this.dataDir, "diagnostics");
     this.accountsFile = path.join(this.dataDir, "accounts.json");
+    this.uploadsFile = path.join(this.dataDir, "uploads.json");
   }
 
   async initialize(): Promise<void> {
@@ -244,6 +248,10 @@ export class FlowStore {
       ...(request.model ? { model: request.model } : {}),
       ...(request.aspectRatio ? { aspectRatio: request.aspectRatio } : {}),
       ...(request.durationSeconds ? { durationSeconds: request.durationSeconds } : {}),
+      ...(request.videoMode ? { videoMode: request.videoMode } : {}),
+      ...(request.startFrame ? { startFrame: request.startFrame } : {}),
+      ...(request.endFrame ? { endFrame: request.endFrame } : {}),
+      ...(request.resolution ? { resolution: request.resolution } : {}),
       ...(request.fileName ? { fileName: request.fileName } : {}),
     };
     await this.saveJob(job);
@@ -268,6 +276,41 @@ export class FlowStore {
     Object.assign(job, patch, { status });
     await this.saveJob(job);
     return job;
+  }
+
+  private uploadCacheKey(accountId: string, projectUrl: string, sha256: string): string {
+    return `${validateAccountId(accountId)}|${canonicalFlowProjectUrl(projectUrl)}|${sha256}`;
+  }
+
+  async hasUploadedAsset(accountId: string, projectUrl: string, sha256: string): Promise<boolean> {
+    const cache = await readJson<Record<string, { fileName: string; uploadedAt: string }>>(this.uploadsFile, {});
+    return Boolean(cache[this.uploadCacheKey(accountId, projectUrl, sha256)]);
+  }
+
+  async recordUploadedAsset(accountId: string, projectUrl: string, sha256: string, fileName: string): Promise<void> {
+    await this.withUploadsLock(async () => {
+      const cache = await readJson<Record<string, { fileName: string; uploadedAt: string }>>(this.uploadsFile, {});
+      cache[this.uploadCacheKey(accountId, projectUrl, sha256)] = {
+        fileName,
+        uploadedAt: new Date().toISOString(),
+      };
+      await atomicWriteJson(this.uploadsFile, cache);
+    });
+  }
+
+  private async withUploadsLock<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.uploadsTail;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.uploadsTail = previous.then(() => current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
   }
 
   private async withAccountsLock<T>(operation: () => Promise<T>): Promise<T> {

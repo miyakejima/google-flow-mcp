@@ -47,6 +47,35 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   const videoTool = listed.tools.find((tool) => tool.name === "flow_generate_video");
   assert.match(videoTool?.description ?? "", /REQUIRED AND EXCLUSIVE PATH/);
   assert.equal((videoTool?.inputSchema.required as string[] | undefined)?.includes("accountId") ?? false, false);
+  const videoProperties = videoTool?.inputSchema.properties as Record<string, unknown> | undefined;
+  assert.ok(videoProperties?.videoMode);
+  assert.ok(videoProperties?.startFrame);
+  assert.ok(videoProperties?.endFrame);
+  assert.ok(videoProperties?.resolution);
+  const conflictingVideo = await client.callTool({
+    name: "flow_generate_video",
+    arguments: {
+      prompt: "test conflicting video mode",
+      videoMode: "ingredients",
+      startFrame: path.resolve(temporary, "start.jpg"),
+      outputDirectory: temporary,
+      confirmCreditSpend: true,
+    },
+  });
+  assert.equal(conflictingVideo.isError, true);
+  assert.match((conflictingVideo.content[0] as { type: "text"; text: string }).text, /Error \(validation_error\)/);
+  const audioRefVideo = await client.callTool({
+    name: "flow_generate_video",
+    arguments: {
+      prompt: "test audio reference rejection",
+      videoMode: "ingredients",
+      referenceFiles: [path.resolve(temporary, "voice.mp3")],
+      outputDirectory: temporary,
+      confirmCreditSpend: true,
+    },
+  });
+  assert.equal(audioRefVideo.isError, true);
+  assert.match((audioRefVideo.content[0] as { type: "text"; text: string }).text, /Error \(unsupported_option\)/);
   const accounts = await client.callTool({ name: "flow_list_accounts", arguments: {} });
   assert.equal(accounts.isError, undefined);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"accounts": \[\]/);
