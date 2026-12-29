@@ -196,7 +196,13 @@ export class FlowAdapter {
       const currentUrl = page.url();
       if (access.workspaceAvailable) {
         await this.openProject(page);
-        await this.ensureAgentAutoApprove(page);
+        // Flow's redesigned homepage exposes a direct prompt workspace without
+        // the legacy Agent settings trigger. A signed-in workspace is still a
+        // valid connection, so only configure AUTO_APPROVE when the Agent UI
+        // is actually available.
+        if (await this.hasAgentSettingsTrigger(page)) {
+          await this.ensureAgentAutoApprove(page);
+        }
         await this.store.markAccountConnected(account.id);
       }
       if (access.workspaceAvailable && !attached) {
@@ -653,6 +659,13 @@ export class FlowAdapter {
     await tune.click();
     await page.waitForTimeout(400);
     return (await page.locator('[role="tablist"]').count()) >= 2;
+  }
+
+  private async hasAgentSettingsTrigger(page: Page): Promise<boolean> {
+    return Boolean(await firstVisible([
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^tune$/ }) }),
+      page.locator("button").filter({ has: page.locator("i", { hasText: /^settings_2$/ }) }),
+    ]));
   }
 
   private async readAgentSettings(page: Page, durationHints: number[]): Promise<AgentSettingsCapabilities> {
