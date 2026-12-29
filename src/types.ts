@@ -1,6 +1,8 @@
 export const FLOW_URL = "https://labs.google/fx/tools/flow";
 
 export type MediaType = "video" | "image";
+export type VideoMode = "ingredients" | "frames";
+export type UiMode = "agent" | "direct" | "legacy";
 export type UpscaleFactor = string;
 export type AccountConnectionStatus = "unverified" | "connected" | "needs_reconnect" | "access_unavailable";
 export type JobStatus =
@@ -86,6 +88,10 @@ export interface FlowJob {
   model?: string;
   aspectRatio?: string;
   durationSeconds?: number;
+  videoMode?: VideoMode;
+  startFrame?: string;
+  endFrame?: string;
+  resolution?: string;
   outputs: number;
   upscale: UpscaleFactor;
   availableUpscales?: string[];
@@ -102,6 +108,7 @@ export interface FlowJob {
   creditConfirmationMode?: "auto_approve";
   baselineMediaCount?: number;
   baselineMediaKeys?: string[];
+  baselineFailureCount?: number;
   generatedAssets?: MediaAssetIdentity[];
   createdAt: string;
   updatedAt: string;
@@ -115,6 +122,10 @@ export interface GenerationRequest {
   model?: string;
   aspectRatio?: string;
   durationSeconds?: number;
+  videoMode?: VideoMode;
+  startFrame?: string;
+  endFrame?: string;
+  resolution?: string;
   outputs: number;
   referenceFiles: string[];
   upscale: UpscaleFactor;
@@ -137,6 +148,9 @@ export interface UiCapabilities {
   };
   aspectRatiosByMedia?: { image: string[]; video: string[] };
   outputCountsByMedia?: { image: number[]; video: number[] };
+  videoModes?: VideoMode[];
+  resolutionsByMedia?: { image?: string[]; video?: string[] };
+  acceptedUploadExtensions?: string[];
   visibleModels: string[];
   visibleAspectRatios: string[];
   visibleDurations: number[];
